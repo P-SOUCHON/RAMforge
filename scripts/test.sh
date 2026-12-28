@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 # Run RAMforge tests with the native llama.cpp/ggml loader path configured.
 #
-# RAMforge links `forge-core`, which links the prebuilt upstream shared
-# libraries. `cargo:rustc-link-arg` does not propagate across crates, so the
+# RAMforge links `forge-core` from its pinned forgeCORE Git dependency, and
+# that crate links the prebuilt upstream shared libraries. Cargo fetches the
+# pinned forgeCORE revision automatically; no sibling forgeCORE checkout is
+# required. `cargo:rustc-link-arg` does not propagate across crates, so the
 # final RAMforge test binaries do not carry an rpath. This script supplies the
 # loader path for the test process only; it does not modify system-wide
 # configuration.
@@ -24,8 +26,11 @@ set -eu
 repo_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 workspace_dir=$(CDPATH= cd -- "$repo_dir/.." && pwd)
 
+build_dir="${FORGE_LLAMA_BUILD_DIR:-build}"
+export FORGE_LLAMA_BUILD_DIR="$build_dir"
+
 if [ -z "${FORGE_LLAMA_DIR:-}" ]; then
-    if [ -d "$workspace_dir/native/build/bin" ]; then
+    if [ -d "$workspace_dir/native/$build_dir/bin" ]; then
         FORGE_LLAMA_DIR="$workspace_dir/native"
     else
         FORGE_LLAMA_DIR="/var/tmp/forge-native"
@@ -33,10 +38,11 @@ if [ -z "${FORGE_LLAMA_DIR:-}" ]; then
 fi
 export FORGE_LLAMA_DIR
 
-lib_dir="$FORGE_LLAMA_DIR/build/bin"
+lib_dir="$FORGE_LLAMA_DIR/$build_dir/bin"
 if [ ! -d "$lib_dir" ]; then
     echo "RAMforge test: native library directory not found: $lib_dir" >&2
-    echo "Set FORGE_LLAMA_DIR to a llama.cpp/ggml v0.5.0 tree built with shared libraries." >&2
+    echo "Set FORGE_LLAMA_DIR to a llama.cpp/ggml b13531 tree built with shared libraries and forgeCORE's tracked 16-patch series." >&2
+    echo "Cargo fetches forge-core from its pinned Git revision; no sibling forgeCORE checkout is required." >&2
     exit 1
 fi
 

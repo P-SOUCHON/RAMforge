@@ -1,5 +1,7 @@
 # Project state
 
+> **Updated 2026-11-25:** this snapshot predates the execution-core milestone. CPU/GPU/hybrid placement, DeepSeek2 MoE execution, KV dtype forwarding, and combined static-offload plus dynamic staging are now implemented and measured. See [INFERENCE_CORE_OPTIMIZATION_2026-11-25.md](INFERENCE_CORE_OPTIMIZATION_2026-11-25.md). Later statements here that describe GPU or MoE execution as unimplemented are historical.
+
 **As-of date:** 2026-10-30.<br>
 **Repository:** RAMforge workspace at the handoff source checkout.<br>
 **Status labels:** see [README.md](README.md).
@@ -7,14 +9,14 @@
 ## Local verification (2026-10-25)
 
 - The workspace builds and tests against the pinned `forge-core` revision
-  `457c4f7` with Rust/Cargo 1.98.1 and the workspace native tree at
+  `2d38c8c` with Rust/Cargo 1.99.0 and the workspace native tree at
   `/home/neon/Documents/CODE LOCAL/forge/native` (llama.cpp/ggml v0.5.0 plus
   the documented mmap-no-prefetch patch).
 - `scripts/test.sh --workspace --locked` sets `FORGE_LLAMA_DIR` and the
   process-local `LD_LIBRARY_PATH`, auto-detects
   `$FORGE_LLAMA_DIR/models/tiny-llama.gguf` for `FORGE_TEST_MODEL`, then runs
   `cargo test`. A direct `cargo test --workspace --locked` without fixture
-  environment variables passes **531 tests, 0 failed, 19 ignored**. The ignored
+  environment variables passes **618 tests, 0 failed, 37 ignored**. The ignored
   tests are the real-model diagnostics, quantized microbenchmark, opt-in
   GPT-NeoX integration, cgroup enforcement, and CLI real-model residency
   checks (including JSON and reuse-aware). Fixture-gated tests report SKIP when
@@ -50,7 +52,7 @@
   device facts, and (when active) cgroup limit/peak/events/page faults. Without
   `--enforce-ram` it labels the requested budget diagnostic-only; with the flag
   it labels the cgroup v2 `memory.max` enforcement.
-- The `forge-core` pin moved to `457c4f7` to consume
+- The `forge-core` pin moved to `2d38c8c` to consume
   `ModelOptions::use_extra_bufts`, `ModelLoadMode::MmapNoPrefetch`,
   `Model::tensor_mappings()`, `Model::release_tensor_pages()`, bounded
   `Model::prefetch_tensor_pages()`, and `ContextOptions::trace`. The native
@@ -86,13 +88,203 @@
   never authorizes release. It is residency observation only, not proof of a
   read or fault.
 - Five-decode overhead smoke (SmolLM2, tiny-batch decode): one thread
-  observer off 22.20 ms vs on 20.39–21.22 ms; four threads off 9.76 ms vs on
-  10.51–10.96 ms. The spread is noisy; no speedup is claimed. Events were
-  bounded and no drops occurred in these settings.
-- forgeCORE tests: 390 passed, 5 ignored. RAMforge tests: 531 passed, 19
+  observer off 15.98 ms vs on 17.54–18.26 ms; four threads off 6.42 ms vs on
+  6.83–6.97 ms. Sampling at 64 pages/range and 4,096-page execution budget was
+  within noise at one/four threads. Across four strategy smoke runs, systematic
+  was 17.6–19.4 ms, targeted 17.6–18.1 ms (252 skips), and adaptive 17.7–19.7 ms
+  (252 reuses). The spread is noisy; no speedup is claimed.
+- forgeCORE tests: 423 passed, 22 ignored. RAMforge tests: 636 passed, 46
   ignored. New tests cover opt-in/default disabled, exact one event per active
   node with four workers, ordered events, overflow, multiple contexts,
   removal, bounded options, and CLI JSON attribution.
+
+## Operational runtime and throughput (2026-11-21)
+
+- `RuntimePlan` schema 1 resolves maximum-performance, balanced, background,
+  and custom profiles into effective CPU context/batch/ubatch/threads/load
+  mode/repacking. Field statuses identify applied, constrained, advisory,
+  unsupported, and unknown settings; the service reads native effective values
+  back after context creation.
+- `InferenceService` provides a real forgeCORE-backed lifecycle:
+  empty/model_loaded/ready/generating/terminated, streaming callbacks,
+  cooperative cancellation, typed errors, unload, and status. One model and one
+  context are owned at a time; a new context drops the previous one first.
+- `ramforge serve --stdio` exposes the service over local JSON-lines with
+  capability, status, generate, session, unload, and cancel commands. It is a
+  local-process transport, not a network server.
+- `ramforge benchmark` measures real generation/decode tokens per second, TTFT,
+  prompt throughput, context creation, model load, RSS, and effective config.
+  SmolLM2-135M Q4_K_M, 256 context, 4 threads, debug build, warm/uncontrolled:
+  generation median 136.87 tok/s (112.58–155.41), decode 171.70 tok/s, TTFT
+  11.40 ms, prompt 423.31 tok/s, context 5.52 ms, load 234.91 ms.
+- `ramforge optimize` runs bounded maximum-performance/balanced/background
+  workloads and returns an advisory measured recommendation. One-run smoke:
+  121.98 / 137.87 / 103.34 tok/s; balanced recommended. No live session is
+  switched automatically.
+- `ramforge storage` assesses capacity/read-only destinations and supports
+  explicit `--copy --destination --yes` verified copies. Source preservation and
+  fingerprint verification are tested; no deletion or throughput claim.
+- `ramforge serve`, `benchmark`, `optimize`, and `storage` are operational CLI
+  clients of runtime modules; no placeholder endpoints were added.
+- `ModelArchitecture` distinguishes dense and MoE metadata, including expert
+  counts and routed-expert fraction; missing metadata remains unknown.
+- `MemoryHierarchy` and `PlacementModel` separate host RAM, cgroup budget,
+  device memory, storage, file-backed mappings, anonymous/process memory, KV
+  estimate, compute/graph, backend buffers, and staging. Overlapping categories
+  are never summed; unconfirmed placement stays unknown.
+- Release-build throughput matrix (latest session): balanced 8 threads 223.04
+  tok/s (P25–P75 218.94–224.91), maximum-performance 4 threads repacked 205.25,
+  balanced 4 threads 203.92, background 81.44. Earlier sessions measured
+  283.81/267.65 and 269.05/252.02 for balanced 8/4; a final spot check measured
+  219.91/229.50. Absolute rates vary by roughly 25% and the 4/8 ranking
+  reverses, so no reliable winner between 4 and 8 threads is claimed.
+- GPU validation: RTX 3050 Laptop GPU (GA107M, SM 86, 4 GiB VRAM), driver/NVML
+  620.70.06, CUDA 13.2.51, host compiler `g++-15`. CUDA build
+  `native/build-cuda` with SM 86 cubins and `ggml_backend_cuda_reg`.
+- Runtime discovery: registered backends are CUDA (1 device) and CPU (1
+  device); CUDA0 reports 3,974,103,040 bytes total and about 3.87 GB free.
+- Physical inference: CPU, hybrid, and full-GPU generation verified; streaming,
+  cancellation, repeated sessions, unload, and VRAM release exercised.
+- Effective placement: requested 8 -> effective 8 (7 transformer + output);
+  requested 31 -> effective 31 (30 transformer + output). `n_gpu_layers`
+  includes the output layer.
+- Release throughput: first session CPU 240.70, hybrid 289.13, GPU 484.65;
+  reverse order CPU 249.62, hybrid 309.53, GPU 488.89; instrumented session CPU
+  252.53, hybrid 317.56, GPU 488.09 (P95 261.10/325.21/496.39).
+- Memory observability schema 3: native per-buffer model/KV/compute totals,
+  device total/free/used, timestamps and sequence. Full GPU: CUDA0 model
+  103,739,904 B, KV 5,898,240 B, compute 50,921,472 B; hybrid: CUDA0 model
+  46,928,640 B, KV 1,376,256 B, compute 50,921,472 B.
+- CPU plans in the CUDA build explicitly select the CPU device and allocate no
+  CUDA buffer.
+- Allocation/deallocation event counters, transfer bytes/duration, peak VRAM,
+  process attribution, and synchronization duration are explicitly unsupported.
+- Larger-model hybrid: Qwen2.5-7B Q4_K_M, 12 layers (11 transformer + output),
+  CUDA0 model 2,015,414,272 B, CPU-mapped 2,661,705,728 B, 9.30 tok/s,
+  coherent output, 2.90 s load.
+- Read-only tensor storage introspection exposes 273 SmolLM2 tensors across 2
+  model buffers, layer/device/buffer/type/file-backed metadata, and per-layer
+  bytes. RAMforge observability schema 3 aggregates it.
+- Native staging primitives implemented: bounded pageable/pinned/device buffers,
+  handle lifecycle, private-stream H2D/D2H transfers, events, counters, and
+  deterministic failure behavior.
+- Single-layer transfer prototype: SmolLM2 layer 0, 2,596,608 bytes, FNV-1a
+  integrity matched, H2D 6.53 GB/s, D2H 5.41 GB/s; buffers released.
+- Graph-integrated staged inference validated: SmolLM2 layer 0 (2,596,608 B)
+  was staged into independent CUDA storage, graph weight sources were
+  substituted before scheduler allocation (9 substitutions/graph), argmax
+  matched CPU, logit cosine 0.9933, and generated text matched the CPU baseline.
+  Corrupting a staged weight changed logits, proving consumption.
+- Qwen2.5-7B layer 0 staged: 149,112,832 B, 24 substitutions, 5.84 tok/s with
+  the other 27 layers CPU-resident.
+- Multi-layer staged residency validated: SmolLM2 layers 0+1 (5,197,928 B,
+  18 substitutions/layer), exact budget plans, explicit 1M rejection, auto
+  selection within 10M/1G budgets. Qwen2.5-7B auto 1G staged 7 layers
+  (989,857,792 B, 4.40 tok/s).
+- Dynamic same-context residency validated: the native invalidation contract
+  quiesces backends, destroys cached graph results and resets scheduler
+  mappings; staged layers can then be evicted and replaced. SmolLM2 replaced
+  layers 0+1 with 1+2 (invalidation 0.019 ms, eviction 0.137 ms, staging
+  3.028 ms, total 3.188 ms median over five cycles; corruption of the
+  replacement layer changed logits by 10.25). Qwen2.5-7B replaced layers 0-6
+  with 7-13 and back in one context (~2.0 s each), coherent output.
+- Bounded allocation reuse validated: SmolLM2 pipeline allocation count stayed
+  at 4 while reuse advanced 0→2→4→6→8; non-pipelined replacement stabilized at
+  3 allocations with reuse 1,1,2,3.
+- Pending double buffering, asynchronous batch transfers and measured
+  transfer/compute overlap are implemented. Qwen2.5-7B hid 85–109 ms of transfer
+  inside 400–535 ms of compute (100% of transfer). Corruption of a pending layer
+  changed logits by 10.25 after commit.
+- Overlap did not improve end-to-end latency: 790.2 ms overlapped vs 728.1 ms
+  commit-before-compute over five Qwen cycles; concurrent DMA slowed compute.
+- Decision: ALLOCATION REUSE, DOUBLE BUFFERING AND ASYNC TRANSFERS VALIDATED —
+  OVERLAP MEASURED WITHOUT END-TO-END THROUGHPUT GAIN.
+- GPU load/placement failure is explicit; no silent CPU fallback occurs.
+- Out-of-core re-verification: 13.13 GB GPT-NeoX-20B Q4_K_M under an 8 GiB
+  cgroup with `--no-repack --no-prefetch` produced one token, exit 0, 10.877 s
+  wall, 9661 `max` events, and 0 OOM kills. Page release/prefetch/staging is
+  OS paging over existing mappings, not tensor streaming.
+- RAMforge tests: 636 passed, 46 ignored.
+
+## Runtime memory accounting and calibration (2026-11-20)
+
+- `LifecycleRecorder` captures bounded snapshots at nine explicit stages and
+  never polls during decode. Snapshots include process RSS/peak/virtual,
+  anonymous/file/shared/private/swap/locked, mapping counts/bytes, model
+  mapping residency, system/cgroup values, and device free/total memory.
+- `RuntimeAttribution` lists overlapping components and leaves exact
+  unattributed memory unknown rather than fabricating a sum. KV is an estimate;
+  compute/graph/backend/staging allocations are explicitly unobservable.
+- `RuntimeCalibration` schema 1 records machine/model identity, runtime
+  configuration, predicted requirements, lifecycle observations, deltas,
+  comparisons, attribution, and limitations. It contains no local paths and
+  validates on serialization round-trip.
+- `ramforge calibrate` emits text or JSON and writes an optional calibration
+  file. `ramforge machine --calibration FILE` consumes compatible evidence.
+- Estimate comparisons separate valid resident-mapping comparisons from
+  invalid KV/RSS comparisons; zero predictions never emit relative percentages.
+- Plan evidence is applied only when model fingerprint, backend, context, and
+  requested batch match. Otherwise `calibration_incomparable` is reported.
+- SmolLM2-135M Q4_K_M, 256 context, 4 threads, no repack: model-load RSS
+  +126,545,920 bytes; context +6,586,368; prompt +8,364,032; decode 0 in the
+  sampled steps; unload -105,639,936. Tensor payload 103,668,480 predicted vs
+  103,669,760 loaded mapping resident. KV estimate 5,898,240; context RSS
+  delta is not a KV measurement.
+- Lifecycle benchmark: 9 snapshots ca. 2.3–3.4 ms per run; calibration build
+  ca. 0.02 ms; JSON round-trip ca. 1.1–1.5 ms. Warm, single-machine.
+- Compatibility contract schema 1 evaluates model, machine, backend/device,
+  runtime configuration, effective context/batch/ubatch/sequences/threads,
+  KV types, load mode, repacking, native version, cache condition, pressure,
+  cgroup, freshness, and measurement completeness. Only exact matches apply
+  evidence; constrained evidence is display-only; incompatible/incomparable
+  evidence is rejected.
+- `ramforge machine --calibration` emits per-plan compatibility decisions and
+  accepts `--no-repack`, `--no-prefetch`, `--ubatch`, and `--sequences`.
+- RAMforge tests: 636 passed, 46 ignored.
+
+## Machine profiles and candidate plans (2026-11-20)
+
+- `machine_profile` adds versioned `Observed<T>` values with explicit known,
+  unavailable, unsupported, and failed states, provenance, stable/dynamic
+  freshness, and collection sequence. Unknown values are never zero.
+- Linux CPU collection reports architecture, vendor/model, hardware logical
+  CPUs, unique physical cores, affinity, process-visible threads, feature
+  flags, SIMD, NUMA nodes, cache topology, frequency, and cgroup CPU quota
+  where available.
+- Memory collection keeps physical capacity, OS availability, swap, process
+  RSS/peak/virtual, configured RAMforge budget, cgroup limit/current/peak/
+  anon/file/mapped/shmem/swap, and PSI pressure separate.
+- Storage collection reports filesystem, mount point, block-device identity,
+  rotational/SSD/NVMe/network/memory-backed/virtual classification when
+  reliable, read-only state, capacity, and available space. A bounded
+  file-scoped read benchmark labels cache condition and never claims physical
+  device throughput.
+- Device/backend profiles derive from the existing safe forgeCORE registry;
+  missing GPUs remain explicit and do not break CPU plans.
+- `ModelRequirements` separates exact file/tensor bytes from estimated KV and
+  unknown requirements. GGUF file size is not treated as total RAM use, and
+  mapped weights are not assumed resident.
+- `ExecutionPlanCandidate`, `evaluate_plan`, and `compare_plans` provide four
+  profiles (performance, balanced, memory-constrained, maximum-model-size),
+  conservative feasibility, explicit reasons/unknowns, and multi-dimensional
+  comparison without a single hidden score.
+- `ramforge machine --model MODEL --ram 1G --json [--export]` emits the
+  machine profile, model requirements, candidate plans, and comparison.
+  `--export` redacts local storage and cgroup paths.
+- Current machine: Linux 7.3.4, i5-11400H (12 logical / 6 physical), 15.39 GiB
+  RAM, btrfs on solid-state `dm-0`, CPU-only devices, SmolLM2-135M Q4_K_M.
+  Exact tensor payload 103,668,480 bytes; estimated 2,048-token KV 47,185,920
+  bytes. With 64 MiB budget the resident performance plan is infeasible and
+  file-backed plans remain conditional; with 1 GiB performance is feasible
+  with constraints.
+- Resource-profile benchmark (5 runs): profile collection median 1.48–2.39 ms,
+  JSON round-trip 0.32–0.50 ms, requirement derivation 0.02–0.03 ms, candidate
+  plans/comparison 0.06–0.07 ms. Single-machine warm observation only.
+- Models: `ModelRequirements` schema 1, `MachineProfile` schema 1,
+  `ExecutionPlanCandidate` schema 1. Additive changes remain compatible;
+  semantic/removal changes require a version increment.
+- ForgeCORE tests: 423 passed, 22 ignored. RAMforge tests: 636 passed, 46
+  ignored.
 
 ## Residency observability and end-to-end accounting (2026-10-30)
 

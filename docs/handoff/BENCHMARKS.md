@@ -402,16 +402,30 @@ overhead:
 
 | Workers | Sample pages/source | Median decode | Events |
 |---|---:|---:|---:|
-| 1 | 0 (disabled) | 22.15 ms | 10,300 |
-| 1 | 64 | 39.75 ms | 10,300 |
-| 4 | 0 | 11.15 ms | 10,300 |
-| 4 | 64 | 11.10 ms | 10,300 |
+| 1 | 0 (disabled) | 17.22 ms | 10,300 |
+| 1 | 64 | 17.61 ms | 10,300 |
+| 4 | 0 | 6.54 ms | 10,300 |
+| 4 | 64 | 6.66 ms | 10,300 |
 
-The one-worker sampling run was about 79% slower; the four-worker result was
-within noise. Sampling performs one bounded `mincore()` sample per declared
-source per dispatched node, so its cost scales with source count and node
-count. It remains opt-in and diagnostic-only. No speedup or I/O avoidance is
-claimed.
+Strategy comparison at one worker, five decodes, 64 pages/range, 4,096-page
+execution budget. Ranges cover four independent smoke runs:
+
+| Strategy | Median decode | Cache reuses | Cache skips |
+|---|---:|---:|---:|
+| systematic | 17.6–19.4 ms | 0 | 0 |
+| targeted | 17.6–18.1 ms | 0 | 252 |
+| adaptive | 17.7–19.7 ms | 252 | 0 |
+
+The differences are dominated by run-to-run noise; adaptive reuse occurred but
+did not show a clear latency benefit in this smoke test. Targeted skipped 252
+fresh ranges instead of sampling them, which is a behavioral difference rather
+than a measured speedup.
+
+A second sampling run measured 18.53/17.67 ms at one worker and 6.45/8.14 ms at
+four workers; the spread is dominated by run-to-run noise. Sampling performs one bounded
+`mincore()` sample per merged range per dispatched node, subject to a strict
+per-execution unique-page budget. It remains opt-in and diagnostic-only. No
+speedup or I/O avoidance is claimed.
 
 ## CPU node-dispatch observer overhead (2026-10-31)
 
@@ -421,12 +435,12 @@ compute-enabled node and drains after each repetition.
 
 | Workers | Observer | Median decode | Events | Dropped |
 |---|---:|---:|---:|---:|
-| 1 | off | 22.20 ms | 0 | 0 |
-| 1 | on, drained | 20.39 ms | 2,575 | 0 |
-| 1 | on, not drained | 21.22 ms | 3,090 | 0 |
-| 4 | off | 9.76 ms | 0 | 0 |
-| 4 | on, drained | 10.51 ms | 2,575 | 0 |
-| 4 | on, not drained | 10.96 ms | 3,090 | 0 |
+| 1 | off | 15.98 ms | 0 | 0 |
+| 1 | on, drained | 17.54 ms | 2,575 | 0 |
+| 1 | on, not drained | 18.26 ms | 3,090 | 0 |
+| 4 | off | 6.42 ms | 0 | 0 |
+| 4 | on, drained | 6.83 ms | 2,575 | 0 |
+| 4 | on, not drained | 6.97 ms | 3,090 | 0 |
 
 These medians come from one five-decode smoke run and are visibly noisy; the
 four-worker enabled results are about 8–12% slower in this run, while earlier
@@ -436,6 +450,285 @@ observer-only barrier before each node kernel; the disabled path has neither.
 Event storage was fixed at 4,096 entries for drained runs and 65,536 for the
 not-drained run. This is a diagnostic smoke measurement on one machine, not a
 statistically powered benchmark.
+
+## Statistical sampling benchmark (2026-11-20)
+
+Command:
+
+```sh
+FORGE_TEST_MODEL=/models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+  BENCH_RUNS=7 BENCH_ITERATIONS=5 \
+  sh scripts/residency-sampling-bench.sh
+```
+
+The benchmark creates a fresh context for each independent run, warms up one
+decode, then measures five tiny decodes. It reports median, min, max, Q1, Q3,
+page accounting, cache counters, and the explicit
+`warm-cache-uncontrolled` condition.
+
+SmolLM2-135M-Instruct Q4_K_M, one worker, 35 measurements per configuration:
+
+| Config | Median | Min | Max | Q1–Q3 | Fresh pages | Reused pages | Skipped pages | Budget-excluded |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| disabled | 17.58 ms | 16.30 ms | 21.94 ms | 17.00–18.07 ms | 0 | 0 | 0 | 0 |
+| systematic | 16.92 ms | 16.38 ms | 20.40 ms | 16.62–17.27 ms | 143,360 | 0 | 0 | 577,535 |
+| targeted | 17.62 ms | 16.56 ms | 24.50 ms | 17.00–19.75 ms | 143,360 | 0 | 55,454 | 493,941 |
+| adaptive | 17.48 ms | 16.62 ms | 21.11 ms | 17.12–17.80 ms | 143,360 | 55,454 | 0 | 493,941 |
+
+Every configuration sampled the same fresh-page budget per execution. Adaptive
+also reused 55,454 pages from complete cached ranges, increasing observed
+coverage from 143,360 to 198,814 pages without extra `mincore()` work. Targeted
+skipped 55,454 pages and redeployed the budget; it did not present those pages
+as observations.
+
+The medians are close and the maxima are noisy. No latency improvement is
+claimed. All pages were resident under uncontrolled warm-cache conditions;
+this does not validate cold/nonresident behavior.
+
+Range merging microbenchmark:
+
+```sh
+cd forgeCORE
+FORGE_MICROBENCH_ITERATIONS=100000 \
+  cargo test -p forge-core --lib dispatch_range_merge_microbench -- --ignored --nocapture
+```
+
+Observed on the development machine: about 445 ns per merge of eight synthetic
+ranges in a debug build (6 merged ranges). This is a microbenchmark of the
+merge helper only, not end-to-end dispatch overhead.
+
+## Resource profile and candidate-plan benchmark (2026-11-20)
+
+Command:
+
+```sh
+FORGE_TEST_MODEL=/models/SmolLM2-135M-Instruct-Q4_K_M.gguf \
+  PROFILE_BENCH_RUNS=20 sh scripts/resource-profile-bench.sh
+```
+
+Environment: Linux 7.3.4, Intel i5-11400H (12 threads), btrfs root, `/tmp`
+tmpfs, SmolLM2-135M-Instruct Q4_K_M, 1 GiB candidate budget, 4 selected
+threads, warm/uncontrolled.
+
+Five-run smoke (20-run default is available):
+
+| Operation | Median | Min | Max |
+|---|---:|---:|---:|
+| Profile collection | 1.48–1.58 ms | 1.43 ms | 21.16 ms |
+| JSON serialize + deserialize + validate | 0.32–0.34 ms | 0.31 ms | 0.39 ms |
+| Model requirement derivation | 0.021 ms | 0.019 ms | 0.042 ms |
+| Candidate plans + comparison | 0.059–0.068 ms | 0.051 ms | 0.097 ms |
+
+The collection maximum includes native device discovery and OS reads. These
+are local overhead measurements, not multi-machine validation or performance
+guarantees. The benchmark excludes storage I/O.
+
+Storage benchmark (CLI `machine --benchmark-storage`) is likewise bounded and
+labels its cache condition; it never claims physical device throughput.
+
+Example on the development machine:
+
+```sh
+ramforge machine --storage /var/tmp --benchmark-storage \
+  --benchmark-size 8M --benchmark-block 64K --benchmark-runs 3 --json
+```
+
+- Filesystem: btrfs on `dm-0` (253:0), rotational=0, classified solid-state.
+- Median 4.40 GB/s, min 4.31 GB/s, max 4.82 GB/s in two smoke runs
+  (4.12–4.40 GB/s in a later run).
+- `cache_condition = file-cache-drop-requested-unverified`; `physical_claim =
+  false`.
+- These values may be page-cache throughput and must not be reported as
+  physical device performance.
+
+## Runtime lifecycle calibration benchmark (2026-11-20)
+
+Command:
+
+```sh
+CALIBRATION_BENCH_RUNS=10 sh scripts/runtime-calibration-bench.sh
+```
+
+Synthetic lifecycle fixture, warm/local/uncontrolled, five-run smoke:
+
+| Operation | Median | Min | Max |
+|---|---:|---:|---:|
+| 9 lifecycle snapshots | 2.70 ms | 2.25 ms | 3.41 ms |
+| Calibration build | 0.022 ms | 0.019 ms | 0.038 ms |
+| JSON serialize/deserialize/validate | 1.21 ms | 1.09 ms | 1.52 ms |
+| Compatibility evaluation | 13.5 µs | 12.6 µs | 13.5 µs |
+
+Snapshot cost is dominated by `/proc` parsing and device discovery. No
+per-decode polling occurs. These values are not a performance guarantee.
+
+Measured calibration example (SmolLM2-135M Q4_K_M, 256 context, 4 threads,
+no repack):
+
+- model-load RSS delta 126,545,920 B;
+- context-create RSS delta 6,586,368 B;
+- prompt RSS delta 8,364,032 B;
+- decode delta 0 B in measured steps;
+- unload delta -105,639,936 B;
+- loaded model mapping resident 103,669,760 B;
+- predicted KV 5,898,240 B (estimate; context RSS comparison invalid).
+
+## Operational generation throughput (2026-11-21)
+
+Command:
+
+```sh
+ramforge benchmark MODEL.gguf --profile balanced --ram 1G \
+  --runs 3 --warmup 1 --max-tokens 4 --context 256 --threads 4 \
+  --no-repack --json
+```
+
+SmolLM2-135M Q4_K_M, debug build, 256 effective context, 4 threads,
+warm/uncontrolled. Three measured runs:
+
+| Metric | Median | Range |
+|---|---:|---:|
+| Generation tokens/s | 136.87 | 112.58–155.41 |
+| Decode tokens/s | 171.70 | — |
+| TTFT | 11.40 ms | — |
+| Prompt tokens/s | 423.31 | — |
+| Context creation | 5.52 ms | — |
+| Model load | 234.91 ms | — |
+
+The benchmark creates a fresh context per measured run. Model load is measured
+once and excluded from generation rate. One run is not a reliable comparison.
+
+`ramforge optimize` one-run profile smoke:
+
+| Profile | Generation tokens/s |
+|---|---:|
+| maximum-performance | 121.98 |
+| balanced | 137.87 |
+| background | 103.34 |
+
+Recommendation was balanced; no live session was changed. These results are
+single-machine, warm, and noisy.
+
+Storage assessment/copy was verified on a 105,454,432-byte model copy. Copy
+correctness is verified; no throughput improvement is implied.
+
+## Release-build throughput matrix (2026-11-21)
+
+Release build, SmolLM2-135M Q4_K_M, 256 context, 32 generated tokens, 5
+measured runs + 1 warmup per configuration, CPU-only, warm/uncontrolled.
+Threads are effective native values. Each JSON report includes the resolved
+`plan` with requested/effective field statuses. All plans report
+`execution_mode=cpu` and `gpu_layers=0`.
+
+| Profile | Threads | Repack | Median tok/s | P25–P75 | IQR | Decode tok/s | TTFT |
+|---|---:|---|---:|---:|---:|---:|---:|
+| balanced | 8 | off | 223.04 | 218.94–224.91 | 5.97 | 228.29 | 7.68 ms |
+| maximum-performance | 4 | on | 205.25 | 200.81–206.19 | 5.38 | 210.83 | 8.16 ms |
+| balanced | 4 | off | 203.92 | 191.68–206.01 | 14.33 | 210.17 | 9.34 ms |
+| background | 1 | off | 81.44 | 80.53–82.55 | 2.02 | 84.56 | 25.77 ms |
+
+Model load was 100–106 ms. Context creation was 3.3–4.3 ms. Median prompt
+throughput was 538 tok/s for balanced 4, 655 for balanced 8, 617 for
+maximum-performance 4, and 194 for background.
+
+The balanced 8-thread configuration was fastest in this matrix, but the 4/8
+ranking is not stable. An earlier session measured 283.81 tok/s for 8 threads
+and 267.65 for 4; another order-reversed session measured 269.05 and 252.02;
+a final 5-run spot check measured 219.91 for 8 and 229.50 for 4. Absolute rates
+vary by roughly 25% between sessions and the 4/8 ranges overlap or reverse.
+**No reliable winner between 4 and 8 threads is claimed.** Both clearly exceed
+the single-thread background configuration. Only within-session comparisons
+are treated as evidence, and even those are weak at this dispersion. Repacking
+did not show a reliable improvement.
+
+No GPU benchmark exists: no CUDA backend was built and CUDA is blocked by a
+kernel/userspace driver mismatch plus a missing toolkit. See
+[GPU_ENVIRONMENT.md](GPU_ENVIRONMENT.md). No CPU/GPU speedup, transfer rate, or
+offload result is claimed.
+
+Percentiles use the nearest-rank method. They describe dispersion in this
+session; they are not confidence intervals. No cold-cache, GPU, or large-model
+claim follows from this matrix.
+
+## GPU and hybrid release comparison (2026-11-21)
+
+Same model, prompt, context, token count, build, and CPU thread count. Release
+build, SmolLM2-135M Q4_K_M, 256 context, 32 generated tokens, 5 runs + 1
+warmup, warm/uncontrolled. CUDA build: `native/build-cuda`, SM 86.
+
+| Mode | Requested/effective layers | Median tok/s | P25–P75 | P95 | Decode tok/s | Prompt tok/s | TTFT |
+|---|---|---:|---:|---:|---:|---:|---:|
+| CPU | 0 / 0 | 252.53 | 238.30–257.28 | 261.10 | 259.74 | 669.6 | 7.51 ms |
+| Hybrid | 8 / 8 (7 transformer + output) | 317.56 | 315.53–324.41 | 325.21 | 328.60 | 805.0 | 6.26 ms |
+| GPU | 31 / 31 (30 transformer + output) | 488.09 | 486.21–493.36 | 496.39 | 498.69 | 1449.4 | 3.49 ms |
+
+The first session measured CPU 240.70, hybrid 289.13, and GPU 484.65; the
+reverse-order session measured CPU 249.62, hybrid 309.53, and GPU 488.89. The
+instrumented session is shown above. Instrumentation overhead is below
+session-to-session noise. Full offload is about 1.9–2.0x CPU and hybrid about
+1.2–1.3x on this small model. This is not a universal default; the GPU has
+4 GiB VRAM and the model is 135M parameters.
+
+VRAM free bytes (native snapshots):
+
+| Mode | Before load | After load | After warmup | After unload |
+|---|---:|---:|---:|---:|
+| Hybrid 8 | 3,868,590,080 | 3,820,355,584 | 3,755,343,872 | 3,860,201,472 |
+| GPU 31 | 3,868,590,080 | 3,763,732,480 | 3,690,332,160 | 3,856,007,168 |
+
+Full offload used about 178 MiB after warmup; hybrid about 113 MiB. Free memory
+is a point-in-time observation, not a reservation or a peak.
+
+`n_gpu_layers` includes the output layer: requesting `N` on this 30-layer model
+offloads `N-1` transformer layers plus the output layer. Native readback
+confirmed 7/30 and 30/30 transformer layers for the two GPU configurations.
+
+CPU and GPU greedy outputs share the first token (` Paris`) but may diverge
+afterward because quantized accumulation order differs between backends. Both
+are coherent. Transfer volume, transfer time, GPU utilization, and
+transfer/compute overlap were not instrumented.
+
+Reproduction commands are in
+[GPU_ENVIRONMENT.md](GPU_ENVIRONMENT.md#reproduction).
+
+### Memory observability
+
+Benchmark schema 6 embeds native memory snapshots after warmup, after
+generation, and after unload. Native buffer totals after warmup:
+
+| Mode | CUDA0 model | CUDA0 KV | CUDA0 compute | CUDA_Host | CPU_Mapped | CPU |
+|---|---:|---:|---:|---:|---:|---:|
+| CPU | 0 | 0 | 0 | 0 | 103,668,480 | 57,410,560 |
+| Hybrid 8 | 46,928,640 | 1,376,256 | 50,921,472 | 1,317,888 | 103,666,176 | 4,521,984 |
+| GPU 31 | 103,739,904 | 5,898,240 | 50,921,472 | 1,317,888 | 30,081,024 | 0 |
+
+Device used after warmup was 105.5 MB (CPU), 218.8 MB (hybrid), and 283.8 MB
+(full GPU). Native CUDA buffers accounted for about 100.5 MB and 161.9 MB; the
+remaining ~118–122 MB is driver, desktop, or unclassified usage. Categories are
+overlapping and are not summed into a process total.
+
+Allocation/deallocation event counters, transfer counts/bytes/duration,
+synchronization duration, peak VRAM, and process-attributed device memory are
+reported as unsupported, not zero. Observability sampling took about 53 µs per
+snapshot (100 snapshots in 5.29 ms).
+
+### Larger-model hybrid
+
+Qwen2.5-7B-Instruct Q4_K_M, 12 requested GPU layers, 256 context, 4 CPU
+threads, one run:
+
+| Metric | Value |
+|---|---|
+| Effective layers | 12 (11 transformer + output) |
+| CUDA0 model / KV / compute | 2,015,414,272 / 5,767,168 / 159,383,552 B |
+| CPU-mapped model / CPU KV | 2,661,705,728 / 8,912,896 B |
+| Load time | 2.90 s |
+| Generation | 9.30 tok/s |
+| Prompt | 18.4 tok/s |
+| TTFT | 271.6 ms |
+| Device used | 2,299,133,952 B |
+
+This was a conservative fit, not a speed recommendation. No VRAM exhaustion
+test was performed.
 
 ## Caveats
 
@@ -452,3 +745,26 @@ statistically powered benchmark.
 - GPU execution/residency is not validated.
 - Do not report a speedup from one run; use `REPEATS` and inspect variability.
 - Keep large models opt-in; the harness never downloads anything.
+
+## R2 performance intelligence
+
+R2 adds a persistent performance-intelligence layer and four CLI commands:
+
+```sh
+ramforge forecast MODEL.gguf --context 512 --threads 4 \
+  --performance-profile profiles.json
+ramforge quality-compare baseline.json candidate.json --allow-similar
+ramforge intelligence-plan MODEL.gguf --context 256 --threads 4 \
+  --performance-profile profiles.json --objective throughput
+ramforge calibration-advise MODEL.gguf --context 512 --threads 4 \
+  --performance-profile profiles.json --objective throughput
+```
+
+`benchmark --json` now includes `output_text` per run (schema 22) so free-output
+quality can be compared without regenerating. `--performance-profile` stores
+measurement provenance, dynamic conditions, the hardware profile and optional
+quality evidence. Predictions are estimates and may abstain; see
+`docs/research/R2_PERFORMANCE_INTELLIGENCE/` for the full method and measured
+results.
+
+The native pin, forgeCORE boundary and benchmark safety rules are unchanged.

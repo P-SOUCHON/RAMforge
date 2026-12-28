@@ -78,6 +78,57 @@ fn forgecore_model_and_context_use_native_metadata() {
 }
 
 #[test]
+fn forgecore_native_tokenizer_round_trips_fixture_vocab() {
+    let Some((model, metadata)) = load_fixture() else {
+        return;
+    };
+    let info = model.tokenizer_info().expect("native tokenizer info");
+    assert_eq!(info.n_vocab, metadata.vocab_size);
+    assert!(!info.vocab_type.is_empty());
+    let tokens = model
+        .tokenize_text("hello world", true, false)
+        .expect("native tokenizer encode");
+    assert!(!tokens.is_empty());
+    assert!(tokens.iter().all(|token| *token < info.n_vocab));
+    let text = model
+        .detokenize_text(&tokens, false, false)
+        .expect("native tokenizer decode");
+    assert!(!text.is_empty());
+    let error = model
+        .detokenize_text(&[u32::MAX], false, false)
+        .unwrap_err();
+    assert!(matches!(error, ForgeCoreAdapterError::Tokenizer(_)));
+}
+
+#[test]
+fn forgecore_tokenizer_contract_streaming_matches_non_streaming_on_fixture() {
+    let Some((model, metadata)) = load_fixture() else {
+        return;
+    };
+    let contract = ramforge_runtime::TokenizerContract::new(&model)
+        .expect("provider-native tokenizer contract");
+    assert_eq!(contract.info().n_vocab, metadata.vocab_size);
+    let tokens = contract
+        .encode_prompt("The capital of France is")
+        .expect("provider-native prompt encoding");
+    assert!(!tokens.is_empty());
+    let expected = contract
+        .decode(&tokens, false, false)
+        .expect("non-streaming provider decode");
+    let mut decoder = contract.streaming_decoder();
+    let mut streamed = String::new();
+    for token in &tokens {
+        streamed.push_str(&decoder.push(*token).expect("streaming provider decode"));
+    }
+    streamed.push_str(&decoder.finish().expect("streaming finish"));
+    assert_eq!(streamed, expected);
+    let error = contract
+        .decode(&[u32::MAX], false, false)
+        .expect_err("out-of-range token id must fail");
+    assert!(error.to_string().contains("out of range"));
+}
+
+#[test]
 fn forgecore_batch_decode_returns_owned_logits_for_last_position() {
     let Some((model, _)) = load_fixture() else {
         return;
@@ -106,7 +157,7 @@ fn forgecore_adapter_translates_model_batch_and_decode_errors() {
         .open_context(ForgeCoreContextOptions {
             n_ctx: None,
             n_threads: 0,
-            trace_max_events: None,
+            ..ForgeCoreContextOptions::default()
         })
         .unwrap_err();
     assert!(matches!(
@@ -136,7 +187,7 @@ fn forgecore_adapter_translates_model_batch_and_decode_errors() {
         .open_context(ForgeCoreContextOptions {
             n_ctx: Some(1),
             n_threads: 1,
-            trace_max_events: None,
+            ..ForgeCoreContextOptions::default()
         })
         .expect("one-token context");
     constrained
@@ -308,4 +359,62 @@ fn forgecore_gptneox_generates_tokens_through_the_adapter() {
     }
     assert_eq!(generated.len(), 4);
     println!("forgecore gptneox generated ids: {generated:?}");
+}
+
+#[test]
+#[ignore = "requires FORGE_DEEPSEEK_MODEL=<deepseek2 gguf>; opt-in real-model MoE test"]
+fn forgecore_deepseek2_generates_with_quantized_kv_and_explicit_batch() {
+    let Ok(path) = std::env::var("FORGE_DEEPSEEK_MODEL") else {
+        println!("SKIP: FORGE_DEEPSEEK_MODEL not set (opt-in DeepSeek2 fixture)");
+        return;
+    };
+    let path = PathBuf::from(path);
+    let model = ForgeCoreModel::load(&path).expect("DeepSeek2 fixture must load");
+    let metadata = model.metadata().clone();
+    assert!(
+        metadata
+            .description
+            .to_ascii_lowercase()
+            .contains("deepseek2"),
+        "fixture must be a DeepSeek2 model, got: {}",
+        metadata.description
+    );
+    assert!(metadata.layer_count > 0);
+    assert!(metadata.vocab_size > 0);
+
+    let mut session = model
+        .open_context(ForgeCoreContextOptions {
+            n_ctx: Some(256),
+            n_threads: 6,
+            n_batch: Some(64),
+            n_ubatch: Some(64),
+            kv_type_k: ramforge_runtime::KvCacheType::Q8_0,
+            kv_type_v: ramforge_runtime::KvCacheType::Q8_0,
+            ..ForgeCoreContextOptions::default()
+        })
+        .expect("DeepSeek2 context");
+    let effective = session.effective_context_configuration();
+    assert_eq!(effective.effective_batch_tokens, 64);
+    assert_eq!(effective.effective_ubatch_tokens, 64);
+    assert!(effective.effective_context_tokens >= 256);
+    assert!(!effective.kv_types_native_readback);
+
+    let mut logits = session
+        .decode_tokens(&[1, 5, 9], 0)
+        .expect("DeepSeek2 prompt decode");
+    assert!(logits.values().iter().all(|value| value.is_finite()));
+    for position in 3..7u32 {
+        let best = logits
+            .values()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .map(|(index, _)| index as u32)
+            .expect("non-empty logits");
+        logits = session
+            .decode_token(best, position)
+            .expect("DeepSeek2 generated-token decode");
+    }
+    assert_eq!(logits.values().len(), metadata.vocab_size as usize);
 }

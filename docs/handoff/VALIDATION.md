@@ -299,7 +299,7 @@ Not run or not claimed:
 
 ## Predictive residency validation — 2026-10-30
 
-- `cargo test --workspace`: 531 passed, 0 failed, 19 ignored.
+- `cargo test --workspace`: 636 passed, 0 failed, 46 ignored.
 - `cargo clippy --workspace --all-targets -- -D warnings`: passed.
 - `ramforge simulate` deterministic output and budget safety: passed.
 - Real prediction run with saved profile: 64 predictions, 16,650,240 B
@@ -368,13 +368,186 @@ Not run or not claimed:
   three workloads and slower on short-long, with wide variability; this is not
   a general speedup. Mapping delta was 0 B.')
 
+## Operational runtime validation — 2026-11-21
+
+- `cargo test --workspace --locked`: **636 passed, 0 failed, 46 ignored**.
+- Real inference-service tests: load, context, stream, throughput, cancellation
+  and unload passed.
+- CLI benchmark: median generation 136.87 tok/s (112.58–155.41), decode 171.70,
+  TTFT 11.40 ms, prompt 423.31, context 5.52 ms, load 234.91 ms (debug,
+  warm/uncontrolled).
+- CLI serve: status/token/done JSON-lines events passed.
+- CLI optimize: measured 121.98/137.87/103.34 tok/s for maximum/balanced/
+  background; advisory balanced recommendation.
+- CLI storage: 105,454,432-byte verified copy with source preserved.
+- CUDA build validated: pin unchanged, `native/build-cuda`, SM 86 cubins,
+  `ggml_backend_cuda_reg` present; CUDA and CPU backends registered.
+- CUDA0 enumerated as RTX 3050 Laptop GPU, compute capability 8.6, 4 GiB VRAM.
+- Physical GPU/hybrid inference validated with SmolLM2-135M Q4_K_M: effective
+  layers 8 (7 transformer + output) and 31 (30 transformer + output), output
+  device GPU, real tokens generated. Cancellation, repeated sessions, unload,
+  and VRAM release validated.
+- Release comparison: first session CPU 240.70 tok/s, hybrid 289.13, full GPU
+  484.65; reverse order CPU 249.62, hybrid 309.53, GPU 488.89; instrumented
+  session CPU 252.53, hybrid 317.56, GPU 488.09.
+- GPU observability schema 3 validated: native CUDA0/CPU_Mapped/CPU buffer
+  model/KV/compute totals, device used, sampling time/sequence; unsupported
+  counters remain explicit.
+- Allocation/deallocation counters, transfer accounting, peak VRAM, process
+  attribution, and synchronization duration were not available and are marked
+  unsupported.
+- Repeated GPU load/unload cycles released buffers and returned to baseline.
+- Larger-model hybrid: Qwen2.5-7B Q4_K_M, 12 effective layers, 9.30 tok/s,
+  coherent output, 2.90 s load.
+- Read-only tensor storage introspection validated physically: 273 tensors,
+  2 model buffers, layer 0 = 2,596,608 bytes; file-backed and CUDA0 metadata
+  agree with placement and breakdown.
+- Staging primitives validated physically: bounded buffers, private-stream
+  H2D/D2H, event completion, counters, release/double-release/busy checks,
+  allocation failure, and cancellation refusal during active copy.
+- Single-layer prototype: 2,596,608 bytes copied and read back byte-identically;
+  model remained usable. Inference did not consume the staged copy.
+- Graph-integrated staged inference validated: SmolLM2 layer 0, 9 tensors,
+  2,596,608 B, 9 substitutions per graph, equal argmax, cosine 0.9933,
+  matching generated text; corruption control changed logits. Qwen2.5-7B
+  layer 0: 12 tensors, 149,112,832 B, 24 substitutions, 5.84 tok/s.
+- Multi-layer staged inference validated: SmolLM2 layers 0+1, 5,197,928 B,
+  18 substitutions per layer, matching text; explicit 1M budget rejected before
+  staging; auto 10M accepted layers 0-3. Qwen2.5-7B auto 1G staged 7 layers
+  (989,857,792 B, 4.40 tok/s).
+- Native lifecycle validated: eviction during/after execution is refused until
+  `llama_context_invalidate_graph()` quiesces backends, resets cached graph
+  results and clears scheduler mappings. Duplicate invalidation is idempotent;
+  duplicate eviction is `not_staged`.
+- Dynamic same-context residency validated: SmolLM2 replaced layers 0+1 with
+  1+2 for five cycles (5 invalidations, 5 releases, 7 allocations, 0 reuse),
+  median total 3.188 ms (P25 3.063, P75 3.272, P95 3.491). Corrupting the
+  replacement layer changed logits by 10.25 with 9 substitutions.
+- Qwen2.5-7B replaced layers 0-6 (989,857,792 B) with 7-13 (953,903,104 B) and
+  back in one context (~2.0 s each) with coherent output.
+- Injected stage failure restored the old selection; injected rollback failure
+  moved the service to `failed` and rejected generation.
+- Bounded allocation reuse validated: pooled evicted buffers are reused; native
+  `reuse_count` advances and allocation count stabilizes (SmolLM2 pipeline 4
+  allocations across five cycles; replacement 3 allocations with reuse 1,1,2,3).
+- Pending double buffering validated: active inference executes while a complete
+  pending selection is allocated and filled; commit requires invalidation.
+- Async batch transfers validated with CUDA start/completion events and a
+  low-priority staging stream.
+- Measured overlap: SmolLM2 transfer 0.94–1.31 ms hidden in 70–78 ms compute;
+  Qwen 7B transfer 85–109 ms hidden in 400–535 ms compute.
+- Corruption control on a committed pending layer changed logits by 10.25 with
+  9 substitutions.
+- Hardware calibration validated physically: pinned 6.3–7.1 GB/s, pageable
+  4.7–5.7 GB/s, 64 KiB latency 8–21 µs, chunking medians within 2.5% (no
+  material benefit), identity-bound and versioned JSON.
+- Adaptive policy tests: missing/stale calibration fallback, profile constraints,
+  interleaved exploration, measured sync/async selection, hysteresis and user
+  override.
+- Physical adaptive runs: Qwen Balanced chose synchronous (async within 5%),
+  Maximum Performance chose synchronous after measurement, identity mismatch
+  and Background profile forced synchronous.
+- Smallest-first residency: 8 layers/1,049,083,904 B vs 7/989,857,792 B;
+  6.418 vs 6.161 tok/s median over five runs; TTFT 212.5 vs 221.5 ms.
+- Host staging validated physically: direct-to-pinned read, coalesced GGUF
+  ranges, bounded pinned pool, mapping cache and async worker reads.
+- Qwen host preparation: 276.1 ms copy → 178.4 ms direct coalesced; read
+  137.3 → 69.7 ms; 48 tensors → 2 groups.
+- End-to-end Qwen five-cycle order-controlled medians: 728.4/758.2 ms sync vs
+  691.4/687.2 ms async host-read (~7% lower).
+- Direct-read bytes matched model reads for two split GGUF shard files; layers
+  20–23 generated coherent text.
+- Bounded parallel storage reads validated: byte-exact output and outstanding-
+  byte admission limit tested; coalesced c=1 remained best (59.9 ms vs 61.0/83.5
+  at c=2/4); per-tensor c=4 improved to 59.9 ms but did not beat coalesced.
+- Predictive prefetch accounting validated: three SmolLM2 cycles committed
+  15,040,512 B with zero waste; abort + commit produced 500 permille hit rate and
+  non-zero wasted bytes.
+- io_uring rejected with evidence: runtime libs/sysctl present, headers absent,
+  coalesced pread already saturates warm-cache workload.
+- Partial residency validated physically: shared active allocation device
+  pointer survives delta commit; only new layer is staged; removed layer is
+  released; inference consumes the new layer.
+- Qwen overlapping transition: read/transfer 280.2/298.2 MB versus 560.5/578.5
+  full, preserved 280.2 MB, transition 42.1–44.2 ms versus 82.5–87.6 ms,
+  allocations 6 versus 8.
+- Removal-only delta commits zero transfer bytes. Injected pending failure and
+  abort preserve the active set; concurrent prepare is rejected.
+- Standby cache validated: Qwen alternating transitions after the first read and
+  transferred zero bytes; transition times 0.2/1.2/0.5/0.3 ms with two promoted
+  layers; native/device-pointer preservation and inference consumption tested.
+- Predictor validated: repeat, alternating and constant-shift patterns; horizon
+  one; SmolLM2 4/4 hits, 2 unknown warmup.
+- Thread defaults changed to physical cores with measured Qwen improvement:
+  6.200/5.753 tok/s vs 3.965/2.104 at logical 12 threads.
+- CUPTI tracer tool and attribution documented; graph-mode timestamps partial.
+- Decision: PARTIAL RESIDENCY + STANDBY VALIDATED — REPEATED TRANSITIONS
+  ZERO-READ — PHYSICAL-CORE THREAD DEFAULT IMPROVES STAGED TPS.
+- Native effective placement readback is wired through forgeCORE and RAMforge;
+  zero-effective GPU loads are rejected. No silent CPU fallback.
+- `RuntimePlan` schema is 2; benchmark schema is 15; service API 7; staging
+  plan schema 8; calibration schema 1; GPU observability schema 3.
+- Release-build throughput (latest session): balanced 8 threads 223.04 tok/s
+  (P25–P75 218.94–224.91), maximum-performance 4 threads repacked 205.25,
+  balanced 4 threads 203.92, background 81.44. Earlier sessions measured
+  283.81/267.65 and 269.05/252.02 for balanced 8/4; a final spot check measured
+  219.91/229.50. Absolute rates vary by roughly 25% and the 4/8 ranking
+  reverses, so no reliable winner between 4 and 8 threads is claimed.
+- Out-of-core re-verification (2026-11-21): GPT-NeoX-20B Q4_K_M (13.13 GB)
+  under an 8 GiB cgroup with `--no-repack --no-prefetch` produced one greedy
+  token (` Paris`), exit 0, 10.877 s wall, 184 ms model load, peak charged
+  exactly 8 GiB, 9661 `max` events, 0 OOM kills, and 216,464 page faults (257
+  major). This demonstrates fit and correctness under reclaim, not throughput.
+- Page-scoped release/prefetch/staging is implemented and separately validated;
+  it is OS paging over existing mappings, not tensor/layer streaming.
+- CPU, CUDA, and hybrid execution were exercised on one physical machine.
+  Cold-cache, transfer, utilization, MoE, and tensor/layer streaming claims
+  remain unavailable.
+
+## Runtime calibration validation — 2026-11-20
+
+- `cargo test --workspace --locked`: **636 passed, 0 failed, 46 ignored**.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- Ignored calibration CLI test: passed; nine lifecycle stages, mapping
+  residency, comparisons, attribution, model fingerprint, and plan evidence.
+- `ramforge calibrate` on SmolLM2-135M Q4_K_M: model-load RSS +126,545,920;
+  context +6,586,368; prompt +8,364,032; decode 0; unload -105,639,936.
+- `ramforge machine --calibration` applies evidence only for matching
+  model/context/batch/backend.
+- Lifecycle benchmark: 9 snapshots 2.3–3.4 ms; calibration build 0.02 ms;
+  serialization round-trip 1.1–1.5 ms.
+- Compatibility tests cover exact, constrained, incompatible, incomparable,
+  stale, missing, and insufficient evidence; model/machine/backend/device/
+  load-mode/repacking/context/batch/micro-batch/sequence/thread mismatches;
+  incompatible evidence is verified not to change plan estimates.
+- Only one physical CPU-only machine was exercised. KV, compute-buffer,
+  graph/activation, backend, and staging allocations remain unobservable.
+
+## Machine profile and candidate plan validation — 2026-11-20
+
+- `cargo test --workspace`: **636 passed, 0 failed, 46 ignored**.
+- `cargo clippy --workspace --all-targets -- -D warnings`: passed.
+- `ramforge machine --model ... --ram 1G --json`: passed; includes CPU,
+  memory, storage, device, model requirements, four plans, and comparison.
+- `ramforge machine --model ... --ram 1M --json`: resident performance plan is
+  infeasible; file-backed plans are not reported as definitely feasible.
+- Ignored CLI machine tests: 2 passed.
+- `scripts/resource-profile-bench.sh` with 5 runs: collection median 1.48–2.39
+  ms, serialization round-trip 0.32–0.50 ms, requirements 0.02–0.03 ms,
+  plans/comparison 0.06–0.07 ms.
+- Synthetic tests cover unknown-vs-zero, observed invariants, missing metadata,
+  overflow, missing GPU, context limits, budget failures, redaction, and
+  deterministic serialization.
+- Only one physical machine was exercised. Multi-machine validation remains
+  outstanding.
+
 ## CPU node-dispatch validation — 2026-10-31
 
-- forgeCORE `cargo test --workspace`: **390 passed, 0 failed, 5 ignored**.
+- forgeCORE `cargo test --workspace`: **423 passed, 0 failed, 23 ignored**.
   New `node_dispatch` tests cover disabled-by-default behavior, installation
   and removal, event drain, overflow, multiple contexts, four-worker
   exactly-once publication, identity fields, and bounded options.
-- RAMforge `cargo test --workspace`: **531 passed, 0 failed, 19 ignored**.
+- RAMforge `cargo test --workspace`: **636 passed, 0 failed, 46 ignored**.
   The ignored real-model CLI test verifies `--node-dispatch-observe` JSON with
   attributed and unattributed events, zero identity mismatches, CPU backend,
   and bounded serialization.
@@ -384,12 +557,15 @@ Not run or not claimed:
   adds neither callback nor barrier. Four-worker test observed one event per
   active node and strictly increasing event sequence.
 - Observer overhead smoke (SmolLM2, five measured decodes per setting):
-  one thread off 22.20 ms vs on 20.39–21.22 ms; four threads off 9.76 ms vs
-  on 10.51–10.96 ms. The spread is noisy; no speedup is claimed. Events were
+  one thread off 15.98 ms vs on 17.54–18.26 ms; four threads off 6.42 ms vs
+  on 6.83–6.97 ms. The spread is noisy; no speedup is claimed. Events were
   bounded, with no drops in the measured settings.
-- Pre-dispatch sampling smoke: one thread 22.15 ms disabled vs 39.75 ms at 64
-  pages/source; four threads 11.15 vs 11.10 ms (within noise). Sampling is
-  diagnostic-only and disabled by default.
+- Pre-dispatch sampling smoke: one thread 17.22 ms disabled vs 17.61 ms at
+  64 pages/range/4,096-page execution budget; four threads 6.54 vs 6.66 ms.
+  A second run measured 18.53/17.67 ms and 6.45/8.14 ms. Strategy ranges across
+  four runs: systematic 17.6–19.4 ms, targeted 17.6–18.1 ms with 252 skips,
+  adaptive 17.7–19.7 ms with 252 reuses. Differences are dominated by noise.
+  Sampling is diagnostic-only and disabled by default.
 - Mapping metadata tests check a nonzero model-instance generation, mapping id,
   file path/size, exact page bounds, and bounded/partial native sampling.
 - Pre-dispatch sampling is implemented for validated file-backed tensor
@@ -419,7 +595,7 @@ RAMforge checks:
 
 ```text
 cargo check --workspace                         passed
-cargo test --workspace                          531 passed, 0 failed, 19 ignored
+cargo test --workspace                          636 passed, 0 failed, 46 ignored
 cargo clippy --workspace --all-targets -D warnings  passed
 ```
 
